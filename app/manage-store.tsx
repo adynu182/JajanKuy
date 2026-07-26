@@ -2,9 +2,9 @@ import { Ionicons } from '@expo/vector-icons';
 import * as ImagePicker from 'expo-image-picker';
 import * as Location from 'expo-location';
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import { addDoc, collection, deleteDoc, doc, getDoc, serverTimestamp, updateDoc } from 'firebase/firestore';
+import { addDoc, collection, deleteDoc, doc, getDoc, getDocFromCache, serverTimestamp, updateDoc } from 'firebase/firestore';
 import { geohashForLocation } from 'geofire-common';
-import React, { useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ActivityIndicator, Alert, Image, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
@@ -33,7 +33,13 @@ export default function ManageStore() {
       const loadData = async () => {
         try {
           const docRef = doc(db, "vendors", id as string);
-          const snap = await getDoc(docRef);
+          let snap;
+          try {
+            snap = await getDoc(docRef);
+          } catch (error) {
+            console.log('ManageStore getDoc network fail, fallback cache:', error);
+            snap = await getDocFromCache(docRef);
+          }
           if (snap.exists()) {
             const data = snap.data();
             setName(data.name);

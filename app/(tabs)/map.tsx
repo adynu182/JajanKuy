@@ -1,8 +1,9 @@
 import { FontAwesome5, Ionicons, MaterialIcons } from '@expo/vector-icons';
 import { Camera, Map as MapLibre, Marker, UserLocation } from '@maplibre/maplibre-react-native';
 import * as Location from 'expo-location';
+import * as Network from 'expo-network';
 import { useRouter } from 'expo-router';
-import { collection, endAt, getDocs, orderBy, query, startAt } from 'firebase/firestore';
+import { collection, endAt, getDocs, getDocsFromCache, orderBy, query, startAt } from 'firebase/firestore';
 import { geohashQueryBounds } from 'geofire-common';
 import { useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Image, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
@@ -39,6 +40,8 @@ export default function MapScreen() {
   const [userLocation, setUserLocation] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [isMapReady, setIsMapReady] = useState(false);
+  const [isConnected, setIsConnected] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const cameraRef = useRef<any>(null);
   const scrollViewRef = useRef<ScrollView>(null);
 
@@ -63,56 +66,83 @@ export default function MapScreen() {
   }, [vendors]);
 
   useEffect(() => {
-    (async () => {
-      let { status } = await Location.requestForegroundPermissionsAsync();
-      let location = null;
-      if (status === 'granted') {
-        let loc = await Location.getCurrentPositionAsync({});
-        location = loc;
-        setUserLocation({
-          latitude: loc.coords.latitude,
-          longitude: loc.coords.longitude,
-          latitudeDelta: 0.01,
-          longitudeDelta: 0.01,
-        });
+    const getDocsWithCacheFallback = async (q: any) => {
+      try {
+        return await getDocs(q);
+      } catch (error) {
+        console.log('Map getDocs network error, fallback cache:', error);
+        return await getDocsFromCache(q);
       }
+    };
 
-      if (location) {
-        const center: [number, number] = [location.coords.latitude, location.coords.longitude];
-        const radiusInM = 5000; // 5km fixed radius
-        const bounds = geohashQueryBounds(center, radiusInM);
-        const promises = [];
-        for (const b of bounds) {
-          const q = query(
-            collection(db, 'vendors'),
-            orderBy('geohash'),
-            startAt(b[0]),
-            endAt(b[1])
-          );
-          promises.push(getDocs(q));
+    const fetchVendors = async () => {
+      try {
+        const networkState = await Network.getNetworkStateAsync();
+        const connected = networkState.isConnected ?? false;
+        setIsConnected(connected);
+        setLoadError(null);
+
+        let { status } = await Location.requestForegroundPermissionsAsync();
+        let location = null;
+        if (status === 'granted') {
+          let loc = await Location.getCurrentPositionAsync({});
+          location = loc;
+          setUserLocation({
+            latitude: loc.coords.latitude,
+            longitude: loc.coords.longitude,
+            latitudeDelta: 0.01,
+            longitudeDelta: 0.01,
+          });
         }
 
-        const snapshots = await Promise.all(promises);
-        let list: any[] = [];
-        for (const snap of snapshots) {
-          for (const doc of snap.docs) {
-            const data = doc.data();
-            const distance = getDistance(
-              location.coords.latitude,
-              location.coords.longitude,
-              data.lat,
-              data.lng
+        if (location) {
+          const center: [number, number] = [location.coords.latitude, location.coords.longitude];
+          const radiusInM = 5000; // 5km fixed radius
+          const bounds = geohashQueryBounds(center, radiusInM);
+          const promises = [];
+          for (const b of bounds) {
+            const q = query(
+              collection(db, 'vendors'),
+              orderBy('geohash'),
+              startAt(b[0]),
+              endAt(b[1])
             );
-            if (distance <= 5) {
-              list.push({ id: doc.id, ...data, distanceKm: distance.toFixed(1) });
+            promises.push(getDocsWithCacheFallback(q));
+          }
+
+          const snapshots = await Promise.all(promises);
+          let list: any[] = [];
+          for (const snap of snapshots) {
+            if (!snap) continue;
+            for (const doc of snap.docs) {
+              const data = doc.data();
+              const distance = getDistance(
+                location.coords.latitude,
+                location.coords.longitude,
+                data.lat,
+                data.lng
+              );
+              if (distance <= 5) {
+                list.push({ id: doc.id, ...data, distanceKm: distance.toFixed(1) });
+              }
             }
           }
+          const uniqueVendors = Array.from(new Map(list.map(item => [item.id, item])).values());
+          setVendors(uniqueVendors);
         }
-        const uniqueVendors = Array.from(new Map(list.map(item => [item.id, item])).values());
-        setVendors(uniqueVendors);
+
+        if (!connected) {
+          setLoadError('Koneksi internet lemah atau offline. Menampilkan data cache jika tersedia.');
+        }
+      } catch (error) {
+        console.log('Map fetchVendors failed:', error);
+        setLoadError('Gagal memuat data peta. Periksa koneksi internet dan coba lagi.');
+      } finally {
+        setLoading(false);
       }
-      setLoading(false);
-    })();
+    };
+
+    fetchVendors();
   }, []);
 
   const handleRecenter = () => {

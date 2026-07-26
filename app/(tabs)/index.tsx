@@ -1,8 +1,9 @@
 import { FontAwesome5, Ionicons } from '@expo/vector-icons';
 import * as Location from 'expo-location';
+import * as Network from 'expo-network';
 import { useRouter } from 'expo-router';
 import { onAuthStateChanged } from 'firebase/auth';
-import { collection, endAt, getDocs, limit, onSnapshot, orderBy, query, startAt } from 'firebase/firestore';
+import { collection, endAt, getDocs, getDocsFromCache, limit, onSnapshot, orderBy, query, startAt } from 'firebase/firestore';
 import { geohashQueryBounds } from 'geofire-common';
 // Make sure existing imports are preserved/merged
 import { useEffect, useRef, useState } from 'react';
@@ -45,6 +46,8 @@ export default function HomeScreen() {
   const [user, setUser] = useState<any>(null);
   const [visibleCount, setVisibleCount] = useState(10);
   const [promoImages, setPromoImages] = useState<string[]>([]);
+  const [isConnected, setIsConnected] = useState<boolean>(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const router = useRouter();
 
   useEffect(() => {
@@ -63,8 +66,8 @@ export default function HomeScreen() {
   // Fetch Promo Images from Firestore
   useEffect(() => {
     const fetchPromos = async () => {
+      const q = query(collection(db, 'promos'));
       try {
-        const q = query(collection(db, 'promos'));
         const qs = await getDocs(q);
         if (!qs.empty) {
           // Supports documents with 'imageUrl' or 'image' fields
@@ -74,7 +77,18 @@ export default function HomeScreen() {
           }
         }
       } catch (e) {
-        console.log("Error fetching promos:", e);
+        console.log("Error fetching promos network, trying cache:", e);
+        try {
+          const qs = await getDocsFromCache(q);
+          if (!qs.empty) {
+            const images = qs.docs.map(doc => doc.data().imageUrl || doc.data().image).filter(Boolean);
+            if (images.length > 0) {
+              setPromoImages(images);
+            }
+          }
+        } catch (cacheError) {
+          console.log("Error fetching promos from cache:", cacheError);
+        }
       }
     };
     fetchPromos();
@@ -115,60 +129,85 @@ export default function HomeScreen() {
   }, [user]);
 
   useEffect(() => {
-    (async () => {
-      let { status } = await Location.requestForegroundPermissionsAsync();
-      let location = null;
-      if (status === 'granted') {
-        location = await Location.getCurrentPositionAsync({});
-        setUserLocation(location.coords);
+    const getDocsWithCacheFallback = async (q: any) => {
+      try {
+        return await getDocs(q);
+      } catch (error) {
+        console.log('Firestore network query failed, trying cache fallback:', error);
+        return await getDocsFromCache(q);
       }
+    };
 
-      let list: any[] = [];
-      if (location) {
-        const center: [number, number] = [location.coords.latitude, location.coords.longitude];
-        const radiusInM = 5000;
-        const bounds = geohashQueryBounds(center, radiusInM);
-        const promises = [];
-        for (const b of bounds) {
-          const q = query(
-            collection(db, 'vendors'),
-            orderBy('geohash'),
-            startAt(b[0]),
-            endAt(b[1])
-          );
-          promises.push(getDocs(q));
+    const fetchVendors = async () => {
+      try {
+        const networkState = await Network.getNetworkStateAsync();
+        const connected = networkState.isConnected ?? false;
+        setIsConnected(connected);
+        setLoadError(null);
+
+        let { status } = await Location.requestForegroundPermissionsAsync();
+        let location = null;
+        if (status === 'granted') {
+          location = await Location.getCurrentPositionAsync({});
+          setUserLocation(location.coords);
         }
 
-        const snapshots = await Promise.all(promises);
-        for (const snap of snapshots) {
-          for (const doc of snap.docs) {
-            const data = doc.data();
-            // distance check
-            const distance = calculateDistance(
-              location.coords.latitude,
-              location.coords.longitude,
-              data.lat,
-              data.lng
+        let list: any[] = [];
+        if (location) {
+          const center: [number, number] = [location.coords.latitude, location.coords.longitude];
+          const radiusInM = 5000;
+          const bounds = geohashQueryBounds(center, radiusInM);
+          const promises = [];
+          for (const b of bounds) {
+            const q = query(
+              collection(db, 'vendors'),
+              orderBy('geohash'),
+              startAt(b[0]),
+              endAt(b[1])
             );
-            if (distance <= 5) {
-              list.push({ id: doc.id, ...data, distance, price: data.minPrice || data.price || 0 });
+            promises.push(getDocsWithCacheFallback(q));
+          }
+
+          const snapshots = await Promise.all(promises);
+          for (const snap of snapshots) {
+            if (!snap || snap.empty) continue;
+            for (const doc of snap.docs) {
+              const data = doc.data() as Record<string, any>;
+              const distance = calculateDistance(
+                location.coords.latitude,
+                location.coords.longitude,
+                data.lat,
+                data.lng
+              );
+              if (distance <= 5) {
+                list.push({ id: doc.id, ...data, distance, price: data.minPrice || data.price || 0 });
+              }
             }
           }
+          list = Array.from(new Map(list.map(item => [item.id, item])).values());
+        } else {
+          const q = query(collection(db, 'vendors'), orderBy('createdAt', 'desc'), limit(10));
+          const querySnapshot = connected ? await getDocs(q) : await getDocsFromCache(q);
+          list = querySnapshot.docs.map(doc => {
+            const data = doc.data() as Record<string, any>;
+            return { id: doc.id, ...data, distance: 999, price: data.minPrice || data.price || 0 };
+          });
         }
-        // deduplicate bounds results
-        list = Array.from(new Map(list.map(item => [item.id, item])).values());
-      } else {
-        const q = query(collection(db, "vendors"), orderBy('createdAt', 'desc'), limit(10));
-        const querySnapshot = await getDocs(q);
-        list = querySnapshot.docs.map(doc => {
-          const data = doc.data();
-          return { id: doc.id, ...data, distance: 999, price: data.minPrice || data.price || 0 };
-        });
-      }
 
-      setAllVendors(list);
-      setLoading(false);
-    })();
+        if (!connected) {
+          setLoadError('Koneksi internet lemah atau offline. Menampilkan data cache jika tersedia.');
+        }
+
+        setAllVendors(list);
+      } catch (error) {
+        console.log('Fetch vendors error:', error);
+        setLoadError('Gagal memuat data. Periksa koneksi internet dan coba lagi.');
+      } finally {
+        setLoading(false);
+      }
+    };
+
+    fetchVendors();
   }, []);
 
   // Filter and Sort Effect
@@ -379,6 +418,14 @@ export default function HomeScreen() {
             </TouchableOpacity>
           ) : null
         }
+        ListEmptyComponent={() => (
+          <View style={styles.emptyContainer}>
+            <Text style={styles.emptyTitle}>Tidak ada data yang ditampilkan</Text>
+            <Text style={styles.emptyText}>
+              {loadError || 'Coba periksa koneksi internet atau muat ulang aplikasi.'}
+            </Text>
+          </View>
+        )}
       />
     </View>
   );
@@ -603,6 +650,23 @@ const styles = StyleSheet.create({
   },
   filterTextActive: {
     color: 'white',
+  },
+  emptyContainer: {
+    marginTop: 80,
+    paddingHorizontal: 20,
+    alignItems: 'center',
+  },
+  emptyTitle: {
+    fontSize: 18,
+    fontWeight: '700',
+    color: COLORS.textDark,
+    marginBottom: 8,
+  },
+  emptyText: {
+    fontSize: 14,
+    color: COLORS.textGray,
+    textAlign: 'center',
+    lineHeight: 20,
   },
   loadMoreBtn: {
     backgroundColor: '#f8ddb9ff',

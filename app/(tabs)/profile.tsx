@@ -1,7 +1,8 @@
 import { Ionicons } from '@expo/vector-icons';
+import * as Network from 'expo-network';
 import { useRouter } from 'expo-router';
 import { createUserWithEmailAndPassword, onAuthStateChanged, signInWithEmailAndPassword, signOut } from 'firebase/auth';
-import { collection, doc, getDoc, getDocs, query, setDoc, where } from 'firebase/firestore';
+import { collection, doc, getDoc, getDocFromCache, getDocs, getDocsFromCache, query, setDoc, where } from 'firebase/firestore';
 // Tambah import Firestore
 import { useEffect, useState } from 'react';
 import { ActivityIndicator, Alert, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
@@ -14,6 +15,8 @@ export default function ProfileScreen() {
   const [user, setUser] = useState<any>(null);
   const [userData, setUserData] = useState<any>(null);
   const [loading, setLoading] = useState(true);
+  const [isConnected, setIsConnected] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [isRegister, setIsRegister] = useState(false);
@@ -56,13 +59,30 @@ export default function ProfileScreen() {
 
   // Monitor Status Login
   useEffect(() => {
+    const getDocWithCacheFallback = async (docRef: any) => {
+      try {
+        return await getDoc(docRef);
+      } catch (error) {
+        console.log('Profile getDoc network fail, fallback cache:', error);
+        return await getDocFromCache(docRef);
+      }
+    };
+
     const unsubscribe = onAuthStateChanged(auth, async (currentUser) => {
       setUser(currentUser);
       if (currentUser) {
-        const docRef = doc(db, "users", currentUser.uid);
-        const docSnap = await getDoc(docRef);
-        if (docSnap.exists()) {
-          setUserData(docSnap.data());
+        try {
+          const networkState = await Network.getNetworkStateAsync();
+          setIsConnected(networkState.isConnected ?? false);
+          setLoadError(null);
+          const docRef = doc(db, "users", currentUser.uid);
+          const docSnap = await getDocWithCacheFallback(docRef);
+          if (docSnap.exists()) {
+            setUserData(docSnap.data());
+          }
+        } catch (error) {
+          console.log('Profile user data fetch failed:', error);
+          setLoadError('Tidak dapat memuat data profil. Tampilkan cache jika ada.');
         }
       } else {
         setUserData(null);
@@ -76,20 +96,29 @@ export default function ProfileScreen() {
   // Ambil data dagangan jika user adalah penjual
   useEffect(() => {
     if (user && userData?.role === 'penjual') {
+      const getDocsWithCacheFallback = async (q: any) => {
+        try {
+          return await getDocs(q);
+        } catch (error) {
+          console.log('Profile getDocs network fail, fallback cache:', error);
+          return await getDocsFromCache(q);
+        }
+      };
+
       const fetchMyStores = async () => {
         try {
           const q = query(collection(db, "vendors"), where("ownerId", "==", user.uid));
-          const querySnapshot = await getDocs(q);
+          const querySnapshot = await getDocsWithCacheFallback(q);
           const list = querySnapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
           setMyStores(list);
         } catch (error) {
           console.error("Error fetching stores:", error);
+          setLoadError('Gagal memuat data toko. Menampilkan cache jika tersedia.');
         }
       };
       fetchMyStores();
     }
   }, [user, userData]);
-
   // Generate challenge when register mode is active
   useEffect(() => {
     if (isRegister) {

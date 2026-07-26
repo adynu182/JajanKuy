@@ -1,7 +1,7 @@
 import { Ionicons } from '@expo/vector-icons';
 import { useLocalSearchParams } from 'expo-router';
-import { addDoc, collection, deleteDoc, doc, getDoc, onSnapshot, orderBy, query, runTransaction, serverTimestamp, setDoc, updateDoc, where } from 'firebase/firestore';
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { collection, deleteDoc, doc, getDoc, getDocFromCache, onSnapshot, orderBy, query, runTransaction, serverTimestamp, setDoc, where } from 'firebase/firestore';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, Dimensions, Image, Linking, Modal, ScrollView, StatusBar, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { Gesture, GestureDetector, GestureHandlerRootView } from 'react-native-gesture-handler';
 import Animated, { runOnUI, useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
@@ -115,6 +115,7 @@ export default function DetailJajanan() {
   const insets = useSafeAreaInsets();
   const [vendor, setVendor] = useState<any>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   // State untuk Rating
   const [rating, setRating] = useState(0);
@@ -177,18 +178,42 @@ export default function DetailJajanan() {
   }, [userReview]);
 
   useEffect(() => {
+    const getDocWithCacheFallback = async (docRef: any) => {
+      try {
+        return await getDoc(docRef);
+      } catch (error) {
+        console.log('Detail getDoc network fail, fallback cache:', error);
+        return await getDocFromCache(docRef);
+      }
+    };
+
     const fetchVendor = async () => {
-      const docRef = doc(db, "vendors", id as string);
-      const snap = await getDoc(docRef);
-      if (snap.exists()) setVendor(snap.data());
-      setLoading(false);
+      try {
+        setLoadError(null);
+        const docRef = doc(db, "vendors", id as string);
+        const snap = await getDocWithCacheFallback(docRef);
+        if (snap.exists()) {
+          setVendor(snap.data());
+        } else {
+          setLoadError('Data vendor tidak ditemukan.');
+        }
+      } catch (error) {
+        console.log('Fetch vendor detail failed:', error);
+        setLoadError('Gagal memuat detail. Periksa koneksi internet dan coba lagi.');
+      } finally {
+        setLoading(false);
+      }
     };
 
     const checkFavorite = async () => {
       if (auth.currentUser) {
-        const favRef = doc(db, "users", auth.currentUser.uid, "favorites", id as string);
-        const snap = await getDoc(favRef);
-        setIsFavorite(snap.exists());
+        try {
+          const favRef = doc(db, "users", auth.currentUser.uid, "favorites", id as string);
+          const snap = await getDocWithCacheFallback(favRef);
+          setIsFavorite(snap.exists());
+        } catch (error) {
+          console.log('Check favorite failed:', error);
+        }
       }
     };
 
@@ -201,12 +226,22 @@ export default function DetailJajanan() {
     if (!vendor?.ownerId) return;
     const fetchOwnerWa = async () => {
       try {
-        const ownerDoc = await getDoc(doc(db, "users", vendor.ownerId));
+        const ownerDocRef = doc(db, "users", vendor.ownerId);
+        const ownerDoc = await getDoc(ownerDocRef);
         if (ownerDoc.exists()) {
           setOwnerWhatsapp(ownerDoc.data().whatsapp || '');
         }
       } catch (e) {
         console.error("Error fetching owner WA:", e);
+        try {
+          const ownerDocRef = doc(db, "users", vendor.ownerId);
+          const ownerCacheDoc = await getDocFromCache(ownerDocRef);
+          if (ownerCacheDoc.exists()) {
+            setOwnerWhatsapp(ownerCacheDoc.data().whatsapp || '');
+          }
+        } catch (cacheError) {
+          console.error("Error fetching owner WA from cache:", cacheError);
+        }
       }
     };
     fetchOwnerWa();
@@ -264,8 +299,14 @@ export default function DetailJajanan() {
 
       // Ambil nama user terbaru dari Firestore (di luar transaksi karena read-only)
       const userDocRef = doc(db, "users", auth.currentUser.uid);
-      const userSnap = await getDoc(userDocRef);
-      const currentUserName = userSnap.exists() ? userSnap.data().name : (auth.currentUser.displayName || 'Anonim');
+      let userSnap = null;
+      try {
+        userSnap = await getDoc(userDocRef);
+      } catch (e) {
+        console.log('User doc fetch failed, trying cache:', e);
+        userSnap = await getDocFromCache(userDocRef);
+      }
+      const currentUserName = userSnap?.exists() ? userSnap.data().name : (auth.currentUser.displayName || 'Anonim');
 
       if (userReview) {
         // --- MODE EDIT ---
