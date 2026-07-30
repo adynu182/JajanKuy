@@ -1,4 +1,5 @@
 import { Ionicons } from '@expo/vector-icons';
+import { manipulateAsync, SaveFormat } from 'expo-image-manipulator';
 import * as ImagePicker from 'expo-image-picker';
 import * as Location from 'expo-location';
 import { useLocalSearchParams, useRouter } from 'expo-router';
@@ -87,7 +88,6 @@ export default function ManageStore() {
     });
 
     if (!result.canceled) {
-      const { manipulateAsync, SaveFormat } = require('expo-image-manipulator');
       const manipulated = await manipulateAsync(
         result.assets[0].uri,
         [{ resize: { width: 800 } }],
@@ -103,30 +103,59 @@ export default function ManageStore() {
     }
   };
 
-  const uploadToCloudinary = async (uri: string) => {
-    // Cloudinary credentials from environment variables
+  const uploadToCloudinary = (uri: string): Promise<string | null> => {
+    // XMLHttpRequest is used instead of fetch because React Native 0.86 (Expo SDK 57)
+    // enforces the New Architecture, which has a known regression where fetch + FormData
+    // multipart file uploads silently fail. XHR handles multipart boundaries correctly.
     const cloudName = process.env.EXPO_PUBLIC_CLOUDINARY_CLOUD_NAME;
     const uploadPreset = process.env.EXPO_PUBLIC_CLOUDINARY_UPLOAD_PRESET;
 
     if (!cloudName || !uploadPreset) {
-      console.error('Missing Cloudinary environment variables');
-      return null;
+      console.error('[Cloudinary] Missing env vars: EXPO_PUBLIC_CLOUDINARY_CLOUD_NAME or EXPO_PUBLIC_CLOUDINARY_UPLOAD_PRESET');
+      return Promise.resolve(null);
     }
 
-    const data = new FormData();
-    data.append('file', { uri, type: 'image/jpeg', name: 'upload.jpg' } as any);
-    data.append('upload_preset', uploadPreset);
+    return new Promise((resolve) => {
+      const data = new FormData();
+      data.append('file', { uri, type: 'image/jpeg', name: 'upload.jpg' } as any);
+      data.append('upload_preset', uploadPreset);
 
-    try {
-      const res = await fetch(`https://api.cloudinary.com/v1_1/${cloudName}/image/upload`, {
-        method: 'POST',
-        body: data,
-      });
-      const resData = await res.json();
-      return resData.secure_url;
-    } catch (e) {
-      return null;
-    }
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', `https://api.cloudinary.com/v1_1/${cloudName}/image/upload`);
+
+      xhr.onload = () => {
+        if (xhr.status >= 200 && xhr.status < 300) {
+          try {
+            const resData = JSON.parse(xhr.responseText);
+            if (resData.secure_url) {
+              resolve(resData.secure_url);
+            } else {
+              console.error('[Cloudinary] No secure_url in response:', xhr.responseText);
+              resolve(null);
+            }
+          } catch (e) {
+            console.error('[Cloudinary] Failed to parse response:', xhr.responseText);
+            resolve(null);
+          }
+        } else {
+          console.error('[Cloudinary] Upload failed. HTTP', xhr.status, xhr.responseText);
+          resolve(null);
+        }
+      };
+
+      xhr.onerror = (e) => {
+        console.error('[Cloudinary] XHR network error:', e);
+        resolve(null);
+      };
+
+      xhr.ontimeout = () => {
+        console.error('[Cloudinary] XHR timed out');
+        resolve(null);
+      };
+
+      xhr.timeout = 30000; // 30 second timeout
+      xhr.send(data);
+    });
   };
 
   const handleSave = async () => {
@@ -147,7 +176,7 @@ export default function ManageStore() {
         if (!uploadedUrl) {
           Alert.alert(
             'Upload Foto Gagal',
-            'Foto tidak berhasil diunggah. Periksa koneksi internet Anda dan coba lagi.'
+            'Foto tidak berhasil diunggah. Periksa koneksi internet Anda dan pastikan konfigurasi Cloudinary sudah benar (lihat console log untuk detail error), lalu coba lagi.'
           );
           setLoading(false);
           return;
